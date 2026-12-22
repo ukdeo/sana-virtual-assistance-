@@ -1,0 +1,322 @@
+import time
+import queue
+from pathlib import Path
+from collections import deque
+
+import numpy as np
+import sounddevice as sd
+import requests
+import whisper
+import pyttsx3
+
+from openwakeword.model import Model
+from openwakeword.utils import download_models
+
+from pylips.speech import RobotFace
+from pylips.face import ExpressionPresets
+
+
+# =====================================================
+# CONFIGURATION
+# =====================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = BASE_DIR / "hey_sane.onnx"
+
+SAMPLE_RATE = 16000
+CHANNELS = 1
+BLOCK_SIZE = 1280
+
+WAKE_THRESHOLD = 0.90
+WAKE_COOLDOWN = 2.0
+
+SILENCE_THRESHOLD = 500
+SILENCE_DURATION = 1.2
+MAX_QUESTION_DURATION = 15
+QUESTION_WAIT_TIMEOUT = 8
+PRE_ROLL_BLOCKS = 5
+
+OLLAMA_URL = "http://localhost:11434/api/chat"
+LLM_MODEL = "qwen2.5:3b"
+
+ROBOT_NAME = "myrobot"
+PYLIPS_SERVER = "http://localhost:8000"
+
+
+# =====================================================
+# AUDIO QUEUE
+# =====================================================
+
+audio_queue = queue.Queue(maxsize=100)
+
+
+def audio_callback(indata, frames, time_info, status):
+    audio = indata.copy().reshape(-1)
+
+    try:
+        audio_queue.put_nowait(audio)
+    except queue.Full:
+        try:
+            audio_queue.get_nowait()
+            audio_queue.put_nowait(audio)
+        except (queue.Empty, queue.Full):
+            pass
+
+
+def clear_audio_queue():
+    while True:
+        try:
+            audio_queue.get_nowait()
+        except queue.Empty:
+            break
+
+
+# =====================================================
+# LOAD MODELS AND CONNECT PYLIPS
+# =====================================================
+
+if not MODEL_PATH.exists():
+    raise FileNotFoundError(f"Wake-word model not found: {MODEL_PATH}")
+
+print("Loading Hey Sana wake-word model...")
+download_models()
+wake_model = Model(
+    wakeword_models=[str(MODEL_PATH)],
+    inference_framework="onnx"
+)
+
+print("Loading Whisper...")
+whisper_model = whisper.load_model("base")
+
+print("Connecting to PyLips...")
+face = RobotFace(robot_name=ROBOT_NAME, server_ip=PYLIPS_SERVER)
+print(f"Face page: {PYLIPS_SERVER}/face/{ROBOT_NAME}")
+
+
+# =====================================================
+# SPEECH OUTPUT
+# =====================================================
+
+def speak(text):
+    print("\nSana:", text)
+
+    try:
+        face.express(ExpressionPresets.happy, 1000)
+    except Exception as error:
+        print("Expression error:", error)
+
+    try:
+        engine = pyttsx3.Engine()       # fresh engine every time
+        engine.setProperty("rate", 120)
+        face.tts.engine = engine
+
+        tag = f"sana_{time.time_ns()}"  # new file every time
+        face.save_file(text.replace("'", "’"), tag)
+        face.say_file(tag)
+        face.wait()
+        print("Speech finished.")
+    except Exception as error:
+        print("SPEECH ERROR:", repr(error))
+
+    time.sleep(0.4)                     # let the room echo fade
+    clear_audio_queue()
+
+
+# =====================================================
+# GREETING
+# =====================================================
+
+first_activation = True
+
+
+def greet_sana():
+    global first_activation
+
+    if first_activation:
+        first_activation = False
+        speak("Hello! I am Sana. I am ready to help you.")
+    else:
+        speak("yes! How can I help you?")
+
+
+# =====================================================
+# LOCAL LLM
+# =====================================================
+
+def ask_sana(question):
+    response = requests.post(
+        OLLAMA_URL,
+        json={
+            "model": LLM_MODEL,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are Sana, a friendly and intelligent "
+                        "robot assistant. Speak naturally. Keep answers "
+                        "concise. Avoid markdown, lists and symbols "
+                        "because your response will be spoken aloud."
+                    )
+                },
+                {"role": "user", "content": question}
+            ],
+            "stream": False
+        },
+        timeout=180
+    )
+    response.raise_for_status()
+    return response.json()["message"]["content"].strip()
+
+
+# =====================================================
+# LISTEN AND TRANSCRIBE
+# =====================================================
+
+def listen_to_user():
+    print("\nSana is listening...")
+
+    recorded_audio = []
+    pre_roll = deque(maxlen=PRE_ROLL_BLOCKS)
+    speech_started = False
+    silence_start = None
+    start_time = time.monotonic()
+
+    while True:
+        try:
+            audio = audio_queue.get(timeout=0.5)
+        except queue.Empty:
+            continue
+
+        rms = np.sqrt(np.mean(audio.astype(np.float32) ** 2))
+        now = time.monotonic()
+
+        if not speech_started:
+            pre_roll.append(audio)
+
+            if rms > SILENCE_THRESHOLD:
+                speech_started = True
+                recorded_audio.extend(pre_roll)
+                start_time = now
+                print("Speech detected...")
+            elif now - start_time > QUESTION_WAIT_TIMEOUT:
+                print("No question detected.")
+                return None
+            continue
+
+        recorded_audio.append(audio)
+
+        if rms >= SILENCE_THRESHOLD:
+            silence_start = None
+        elif silence_start is None:
+            silence_start = now
+        elif now - silence_start >= SILENCE_DURATION:
+            break
+
+        if now - start_time >= MAX_QUESTION_DURATION:
+            break
+
+    return np.concatenate(recorded_audio)
+
+
+def transcribe_question(audio_data):
+    print("\nTranscribing...")
+    result = whisper_model.transcribe(
+        audio_data.astype(np.float32) / 32768.0,
+        fp16=False,
+        condition_on_previous_text=False
+    )
+    text = result["text"].strip()
+    print("Recognized:", text)
+    return text
+
+
+def process_question():
+    try:
+        audio_data = listen_to_user()
+
+        if audio_data is None:
+            speak("I did not hear your question.")
+            return
+
+        question = transcribe_question(audio_data)
+
+        if not question:
+            speak("Sorry, I could not understand that.")
+            return
+
+        speak(ask_sana(question))
+
+    except requests.RequestException as error:
+        print("Ollama connection error:", error)
+        speak("Sorry, my local AI service is unavailable.")
+
+    except Exception as error:
+        print("Processing error:", error)
+        speak("Sorry, something went wrong.")
+
+
+# =====================================================
+# WAKE WORD
+# =====================================================
+
+def detect_wake_word(audio):
+    predictions = wake_model.predict(audio)
+    score = max((float(v) for v in predictions.values()), default=0.0)
+
+    if score >= WAKE_THRESHOLD:
+        print("\nHey Sana detected! Score:", round(score, 3))
+        return True
+
+    return False
+
+
+def reset_wake_word():
+    wake_model.reset()
+
+    for _ in range(30):
+        wake_model.predict(np.zeros(BLOCK_SIZE, dtype=np.int16))
+
+
+# =====================================================
+# MAIN LOOP
+# =====================================================
+
+def main():
+    last_finished = 0.0
+
+    try:
+        with sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=CHANNELS,
+            dtype="int16",
+            blocksize=BLOCK_SIZE,
+            callback=audio_callback
+        ):
+            print("Say: Hey Sana. Press CTRL+C to stop.")
+
+            while True:
+                try:
+                    audio = audio_queue.get(timeout=1)
+                except queue.Empty:
+                    continue
+
+                if time.monotonic() - last_finished < WAKE_COOLDOWN:
+                    continue
+
+                if detect_wake_word(audio):
+                    clear_audio_queue()
+                    greet_sana()
+                    process_question()
+
+                    reset_wake_word()
+                    clear_audio_queue()
+                    last_finished = time.monotonic()
+
+                    print("\nSana is ready again. Say Hey Sana.")
+
+    except KeyboardInterrupt:
+        print("\nSana assistant stopped.")
+
+
+if __name__ == "__main__":
+    main()
