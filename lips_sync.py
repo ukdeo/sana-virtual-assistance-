@@ -1,5 +1,8 @@
+import os
 import time
 import queue
+import wave
+import pickle
 from pathlib import Path
 from collections import deque
 
@@ -7,13 +10,14 @@ import numpy as np
 import sounddevice as sd
 import requests
 import whisper
-import pyttsx3
+from piper import PiperVoice
 
 from openwakeword.model import Model
 from openwakeword.utils import download_models
 
 from pylips.speech import RobotFace
 from pylips.face import ExpressionPresets
+from pylips.speech.system_tts import IPA2VISEME
 
 
 # =====================================================
@@ -31,7 +35,7 @@ WAKE_THRESHOLD = 0.90
 WAKE_COOLDOWN = 2.0
 
 SILENCE_THRESHOLD = 500
-SILENCE_DURATION = 1.2
+SILENCE_DURATION = 1.0
 MAX_QUESTION_DURATION = 15
 QUESTION_WAIT_TIMEOUT = 8
 PRE_ROLL_BLOCKS = 5
@@ -41,6 +45,8 @@ LLM_MODEL = "qwen2.5:3b"
 
 ROBOT_NAME = "myrobot"
 PYLIPS_SERVER = "http://localhost:8000"
+
+VOICE_PATH = BASE_DIR / "en_US-lessac-medium.onnx"
 
 
 # =====================================================
@@ -92,6 +98,10 @@ print("Connecting to PyLips...")
 face = RobotFace(robot_name=ROBOT_NAME, server_ip=PYLIPS_SERVER)
 print(f"Face page: {PYLIPS_SERVER}/face/{ROBOT_NAME}")
 
+print("Loading Piper voice...")
+os.makedirs("pylips_phrases", exist_ok=True)
+piper_voice = PiperVoice.load(str(VOICE_PATH))
+
 
 # =====================================================
 # SPEECH OUTPUT
@@ -102,16 +112,28 @@ def speak(text):
 
     try:
         face.express(ExpressionPresets.happy, 1000)
-    except Exception as error:
-        print("Expression error:", error)
 
-    try:
-        engine = pyttsx3.Engine()       # fresh engine every time
-        engine.setProperty("rate", 120)
-        face.tts.engine = engine
+        tag = f"sana_{time.time_ns()}"
+        path = f"pylips_phrases/{tag}.wav"
 
-        tag = f"sana_{time.time_ns()}"  # new file every time
-        face.save_file(text.replace("'", "’"), tag)
+        # Piper creates the voice
+        with wave.open(path, "wb") as wav_file:
+            piper_voice.synthesize_wav(text, wav_file)
+
+        # PyLips' recognizer creates the lip movements
+        out = face.tts.model.recognize(path, timestamp=True, lang_id="eng")
+        rows = [line.split() for line in out.splitlines() if line.strip()]
+        times = [row[0] for row in rows]
+        visemes = [IPA2VISEME.get(row[-1], "IDLE") for row in rows]
+
+        with wave.open(path, "rb") as wav_file:
+            length = wav_file.getnframes() / wav_file.getframerate()
+        times.append(length + 0.2)
+        visemes.append("IDLE")
+
+        with open(f"pylips_phrases/{tag}.pkl", "wb") as f:
+            pickle.dump((times, visemes), f)
+
         face.say_file(tag)
         face.wait()
         print("Speech finished.")
@@ -136,7 +158,7 @@ def greet_sana():
         first_activation = False
         speak("Hello! I am Sana. I am ready to help you.")
     else:
-        speak("yes! How can I help you?")
+        speak("Yes! How can I help you?")
 
 
 # =====================================================
